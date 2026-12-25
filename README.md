@@ -1,53 +1,26 @@
 # NSSM-RS
 
-A Rust implementation of NSSM (Non-Sucking Service Manager) - a tool to convert any console application into a Windows service.
+A Rust implementation of NSSM (Non-Sucking Service Manager) — a lightweight, safe tool to run and supervise any executable or script as a Windows service.
 
 ## Features
 
-- **Full Service Management**: Install, remove, start, stop, restart Windows services
-- **Parameter Configuration**: Set and get service parameters like original NSSM
-- **I/O Redirection**: Redirect stdout, stderr to files
-- **Process Management**: Graceful shutdown with multiple stop methods
-- **Restart Control**: Configurable restart behavior and throttling
-- **Registry Integration**: Store configuration in Windows registry
-- **CLI Compatibility**: Command-line interface compatible with original NSSM
-- **Comprehensive Logging**: Multi-level logging with verbose and debug modes
-- **Custom Program Icon**: Embedded icon for professional appearance
+- **Full Service Management**: Install (with atomic rollback), remove, start, stop, restart, query, and list Windows services
+- **Parameter Configuration**: Set, get, and reset service parameters compatible with original NSSM
+- **Zero-Overhead Kernel Supervision**: Event-driven Win32 handle waiting (0% idle CPU polling, sub-millisecond crash/stop detection) and Job Object process-tree cleanup
+- **I/O Redirection & Log Rotation**: Direct kernel file redirection plus offline and live (`AppRotateOnline`) size/time log rotation
+- **Security Hardening**: Protected SDDL DACLs on service logs, symbolic-link / reparse-point rejection, secret redaction in logs, and support for least-privilege service accounts (`ObjectName`)
+- **Custom Program Icon**: Embedded Windows executable resource metadata and icon
 
 ## Logging Features
 
-NSSM-RS includes comprehensive logging capabilities:
+NSSM-RS includes structured operational logging:
 
-- **Multiple Log Levels**: ERROR, WARN, INFO, DEBUG
-- **Command Line Options**: 
-  - `-v, --verbose`: Enable verbose output (INFO level)
-  - `-d, --debug`: Enable debug output (DEBUG level)
-- **Environment Variable Support**: Use `RUST_LOG` environment variable
-- **Timestamped Output**: All log entries include timestamps
-- **Module-specific Logging**: Different modules can have different log levels
-
-### Logging Examples
-
-```powershell
-# Basic usage (warnings and errors only)
-nssm-rs list
-
-# Verbose mode (includes informational messages)
-nssm-rs -v install MyService "C:\MyApp.exe"
-
-# Debug mode (includes all debugging information)
-nssm-rs -d start MyService
-
-# Using environment variable
-$env:RUST_LOG = "debug"
-nssm-rs list
-```
+- **Log Levels**: `ERROR`, `WARN` (default for CLI), `INFO` (`-v` / `--verbose`), `DEBUG` (`-d` / `--debug`)
+- **Environment Variable Support**: Standard `RUST_LOG` filtering
+- **Secret Redaction**: Sensitive values (`AppEnvironment`, `AppEnvironmentExtra`, `ObjectName` passwords) are automatically redacted in logs
+- **Hardened Service Runtime Logs**: When running as a Windows service, runtime diagnostics are written to `%ProgramData%\nssm-rs\logs\<service>.log` (protected DACL, automatic 5 MiB rotation to `<service>.log.1`)
 
 For detailed logging documentation, see [LOGGING.md](LOGGING.md).
-
-When running as a service, runtime logs (application launches, exits,
-restarts and the stop sequence) are written to
-`%ProgramData%\nssm-rs\logs\<service>.log`.
 
 ## Quick Start
 
@@ -58,211 +31,100 @@ restarts and the stop sequence) are written to
 
 2. **Install a service** (requires Administrator privileges):
    ```powershell
-   nssm-rs install MyService "C:\Path\To\Your\Application.exe"
+   nssm-rs install MyService "C:\Program Files\MyApp\app.exe" --port 8080
    ```
 
-3. **Start the service**:
+3. **Start and inspect the service**:
    ```powershell
    nssm-rs start MyService
-   ```
-
-4. **Check service status**:
-   ```powershell
    nssm-rs status MyService
    ```
 
 ## Commands
 
 ### Service Management
-- `install <service_name> <application> [arguments...]` - Install a new service
-- `remove <service_name> [--confirm]` - Remove a service
-- `start <service_name>` - Start a service
-- `stop <service_name>` - Stop a service
-- `restart <service_name>` - Restart a service
-- `status <service_name>` - Query service status
-- `list` - List all services managed by nssm-rs
+- `install <service_name> <application> [arguments...]` — Install a new service
+- `remove <service_name> [--confirm]` — Stop and remove a service (`--confirm` required in non-interactive scripts)
+- `start <service_name>` — Start a service and wait for `RUNNING`
+- `stop <service_name>` — Stop a service gracefully and wait for `STOPPED`
+- `restart <service_name>` — Restart a service
+- `status <service_name>` — Query current SCM service status
+- `list` — List services managed by `nssm-rs`
 
 ### Configuration
-- `set <service_name> <parameter> <value>` - Set service parameter
-- `get <service_name> <parameter>` - Get service parameter
-- `reset <service_name> <parameter>` - Reset parameter to default
+- `set <service_name> <parameter> <value...>` — Set a service parameter
+- `get <service_name> <parameter>` — Print raw parameter value (script-friendly)
+- `reset <service_name> <parameter>` — Reset a parameter to its default value
 
 ## Supported Parameters
 
-### Application Settings
-- `Application` - Path to the application executable
-- `AppDirectory` - Working directory (defaults to application directory)
-- `AppParameters` - Command line arguments
-- `DisplayName` - Service display name
-- `Description` - Service description
+### Application & SCM Settings
+- `Application` — Path to the application executable
+- `AppDirectory` — Working directory (defaults to application directory)
+- `AppParameters` — Command-line arguments (multiple arguments are quoted according to `CommandLineToArgvW` rules and joined; `""` clears)
+- `DisplayName` — Windows service display name
+- `Description` — Windows service description
+- `Start` — Startup type (`SERVICE_AUTO_START`, `SERVICE_DEMAND_START`, `SERVICE_DISABLED`)
+- `ObjectName` — Service logon account (`LocalSystem`, `NT AUTHORITY\LocalService`, `NT AUTHORITY\NetworkService`, `NT SERVICE\<Name>`, or `<user> <password>`)
+- `DependOnService` — Service dependencies (accepts multiple service names; `""` clears)
 
 ### Process Control
-- `AppPriority` - Process priority (NORMAL_PRIORITY_CLASS, HIGH_PRIORITY_CLASS, etc.)
-- `AppNoConsole` - Disable console allocation (0/1)
-- `Start` - Service start type (SERVICE_AUTO_START, SERVICE_DEMAND_START, SERVICE_DISABLED)
+- `AppPriority` — Process priority (`REALTIME_PRIORITY_CLASS`, `HIGH_PRIORITY_CLASS`, `ABOVE_NORMAL_PRIORITY_CLASS`, `NORMAL_PRIORITY_CLASS`, `BELOW_NORMAL_PRIORITY_CLASS`, `IDLE_PRIORITY_CLASS`)
+- `AppAffinity` — CPU core affinity specification (e.g. `0,2,4-7` or `All`)
+- `AppNoConsole` — Run without allocating a console (`0`/`1`, sets `CREATE_NO_WINDOW`)
 
-### I/O Redirection
-- `AppStdout` - Redirect stdout to file
-- `AppStderr` - Redirect stderr to file
-- `AppStdin` - Redirect stdin from file
+### I/O Redirection & Log Rotation
+- `AppStdout` — Redirect child `stdout` to a file
+- `AppStderr` — Redirect child `stderr` to a file
+- `AppStdin` — Redirect child `stdin` from a file
+- `AppRotateFiles` — Enable output file rotation (`0`/`1`)
+- `AppRotateOnline` — Rotate output files while the child is running (`0`/`1`)
+- `AppRotateBytes` — Size threshold in bytes before rotation (default `1048576`, 64-bit supported)
+- `AppRotateSeconds` — Age/interval threshold in seconds before rotation (default `86400`)
 
 ### Environment
-- `AppEnvironmentExtra` - Extra environment variables for the application.
-  Accepts multiple `KEY=VALUE` entries; set a single empty value (`""`) to clear:
-  ```powershell
-  nssm-rs set MyService AppEnvironmentExtra PORT=8080 "DATA_DIR=C:\My Data"
-  ```
+- `AppEnvironment` — Replace the entire child environment block with the given `KEY=VALUE` entries (`""` clears)
+- `AppEnvironmentExtra` — Add or override `KEY=VALUE` entries in the inherited service environment (`""` clears)
 
 ### Restart Behavior
-- `AppExitAction` - Action on exit (Restart, Ignore, Exit)
-- `AppRestartDelay` - Delay before restart (milliseconds)
-- `AppThrottle` - Minimum runtime before fast restart (milliseconds)
+- `AppExitAction` — Action when the child exits (`Restart`, `Ignore`, `Exit`)
+- `AppRestartDelay` — Delay before restarting a healthy exit (milliseconds)
+- `AppThrottle` — Minimum runtime threshold (milliseconds); faster exits trigger $2^n$s exponential backoff up to 256s
 
 ### Stop Methods
-- `AppStopMethod` - Stop method flags (bitwise combination)
-- `AppStopMethod_Console` - Console Ctrl+C timeout (milliseconds)
-- `AppStopMethod_Window` - Window WM_CLOSE timeout (milliseconds)
-- `AppStopMethod_Threads` - Thread termination timeout (milliseconds)
-
-## Examples
-
-### Basic Service Installation
-```powershell
-# Install a simple service
-nssm-rs install WebServer "C:\MyApp\server.exe"
-
-# Set working directory
-nssm-rs set WebServer AppDirectory "C:\MyApp"
-
-# Set up logging
-nssm-rs set WebServer AppStdout "C:\Logs\server_out.log"
-nssm-rs set WebServer AppStderr "C:\Logs\server_err.log"
-
-# Start the service
-nssm-rs start WebServer
-```
-
-### Advanced Configuration
-```powershell
-# Install with parameters
-nssm-rs install APIService "C:\MyAPI\api.exe" --port 8080 --config production.json
-
-# Configure auto-start
-nssm-rs set APIService Start SERVICE_AUTO_START
-
-# Set high priority
-nssm-rs set APIService AppPriority HIGH_PRIORITY_CLASS
-
-# Configure restart behavior
-nssm-rs set APIService AppExitAction Restart
-nssm-rs set APIService AppRestartDelay 5000
-nssm-rs set APIService AppThrottle 2000
-
-# Start the service
-nssm-rs start APIService
-```
-
-### Python Script as Service
-```powershell
-nssm-rs install PythonService "python.exe" "C:\Scripts\my_service.py"
-nssm-rs set PythonService AppDirectory "C:\Scripts"
-nssm-rs set PythonService AppStdout "C:\Logs\python_service.log"
-nssm-rs set PythonService AppStderr "C:\Logs\python_service_error.log"
-nssm-rs start PythonService
-```
-
-### Node.js Application as Service
-```powershell
-nssm-rs install NodeService "node.exe" "C:\MyApp\server.js"
-nssm-rs set NodeService AppDirectory "C:\MyApp"
-nssm-rs set NodeService AppStdout "C:\Logs\node_service.log"
-nssm-rs set NodeService AppStderr "C:\Logs\node_service_error.log"
-nssm-rs start NodeService
-```
+- `AppStopMethod` — Bitmask of stop stages to skip (`1` = Ctrl+C, `2` = `WM_CLOSE`, `4` = `WM_QUIT`, `8` = job termination)
+- `AppStopMethod_Console` — Console Ctrl+C wait timeout (milliseconds, default `1500`)
+- `AppStopMethod_Window` — Window `WM_CLOSE` wait timeout (milliseconds, default `1500`)
+- `AppStopMethod_Threads` — Thread `WM_QUIT` wait timeout (milliseconds, default `1500`)
 
 ## Architecture
 
-NSSM-RS works in two modes:
+NSSM-RS operates in two modes within a single binary:
 
-1. **Management Mode**: When you run commands like `install`, `start`, etc., nssm-rs acts as a service management tool that interacts with Windows Service Control Manager.
-
-2. **Service Mode**: When Windows starts a service created by nssm-rs, it actually starts nssm-rs itself with the `run` command, which then launches and manages your actual application as a child process.
-
-## Key Features
-
-### Graceful Shutdown
-NSSM-RS attempts multiple methods to stop applications gracefully:
-1. Send Ctrl+C signal to console applications
-2. Send WM_CLOSE message to GUI windows
-3. Terminate threads
-4. Force process termination (as last resort)
-
-### Restart Management
-- Automatic restart on application exit
-- Configurable restart delays
-- Throttling to prevent rapid restart loops
-- Different behaviors based on exit codes
-
-### I/O Management
-- Redirect application output to log files
-- Handle both stdout and stderr
-- Optional stdin redirection
+1. **Management Mode**: CLI subcommands (`install`, `set`, `start`, `stop`, `list`, etc.) configure Windows SCM and `HKLM\SYSTEM\CurrentControlSet\Services\<Name>\Parameters`.
+2. **Service Mode**: Windows SCM launches `nssm-rs.exe run <Name>`, which places the target application inside a `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Job Object, supervises it via Win32 kernel handle waits, and executes a 4-stage graceful stop sequence:
+   1. Console `CTRL_C_EVENT`
+   2. Window `WM_CLOSE`
+   3. Thread `WM_QUIT`
+   4. `TerminateJobObject` (terminating the entire child and grandchild process tree before joining I/O pipes)
 
 ## Requirements
 
-- Windows 10/11 or Windows Server 2016+
-- Administrator privileges for service management
-- Rust 1.70+ for building from source
+- Windows 10 / 11 or Windows Server 2016+
+- Administrator privileges for service installation and control
+- **Rust 1.85+** (Rust Edition 2024) for building from source
 
-## Installation
+## Build Optimization
 
-### Pre-built Binary
-Download the latest release from the releases page and place `nssm-rs.exe` in a directory that's in your system PATH.
+Release builds (`cargo build --release`) are configured for minimal footprint in long-running service deployments:
+- `opt-level = "z"`, `lto = true`, `codegen-units = 1`, `strip = true`, `panic = "abort"`
 
-### Build from Source
-```powershell
-# Clone and build
-git clone <repository-url>
-cd nssm-rs
-cargo build --release
-```
+## Documentation
 
-The executable will be created at `target/release/nssm-rs.exe`.
-
-### Optimized Build
-
-The project is configured for size-optimized release builds:
-- **Strip symbols**: Debug information is removed from the binary
-- **Size optimization**: Uses `-Oz` optimization level for minimal binary size
-- **Performance**: Optimized for deployment while maintaining good performance
-
-## Testing
-
-See [USAGE.md](USAGE.md) for comprehensive usage examples and scenarios.
-
-## Compatibility
-
-NSSM-RS maintains command-line compatibility with the original NSSM while providing:
-- Better error handling and reporting
-- Improved performance through Rust
-- Modern, maintainable codebase
-- Enhanced logging and debugging capabilities
+- [USAGE.md](USAGE.md) — Detailed command and scenario examples
+- [LOGGING.md](LOGGING.md) — CLI and service runtime logging reference
+- [GITHUB_ACTIONS.md](GITHUB_ACTIONS.md) — CI and release workflow reference
 
 ## License
 
-This project is licensed under the MIT License - see the LICENSE file for details.
-
-## Contributing
-
-Contributions are welcome! Please feel free to submit a Pull Request.
-
-## Dependency Management
-
-This project uses GitHub Dependabot to automatically keep dependencies up to date:
-
-- **Cargo Dependencies**: Automatically checks for Rust crate updates weekly
-- **GitHub Actions**: Monitors CI/CD workflow dependencies
-- **Grouped Updates**: Minor and patch updates are grouped together to reduce PR noise
-- **Automated Reviews**: PRs are automatically assigned for review
-
-Dependabot configuration is located in `.github/dependabot.yml`.
+MIT License.

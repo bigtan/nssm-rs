@@ -5,193 +5,109 @@
 ### 1. 安装服务
 
 ```powershell
-# 安装一个简单的服务（以记事本为例）
-nssm-rs install TestService "C:\Windows\System32\notepad.exe"
+# 安装一个简单服务（建议将二进制放在受管理员保护的目录，如 C:\Program Files）
+nssm-rs install MyWebServer "C:\Program Files\MyApp\server.exe" --port 8080 --config "C:\Program Files\MyApp\prod.json"
 
-# 安装带参数的服务
-nssm-rs install MyWebServer "C:\MyApp\server.exe" --port 8080 --config production.json
-
-# 安装 Python 脚本服务
-nssm-rs install PythonTestService "python" "C:\Scripts\my_service.py"
+# 安装带尾部反斜杠路径参数的服务（自动按 CommandLineToArgvW 规则安全转义）
+nssm-rs install Clash "C:\Program Files\Clash\clash.exe" -d "C:\Program Files\Clash\"
 ```
 
 ### 2. 配置服务
 
 ```powershell
-# 设置服务显示名称
-nssm-rs set TestService DisplayName "Test Application Service"
+# 设置显示名称与描述
+nssm-rs set MyWebServer DisplayName "My Production Web Server"
+nssm-rs set MyWebServer Description "Managed by nssm-rs"
 
-# 设置服务描述
-nssm-rs set TestService Description "A test service managed by nssm-rs"
+# 设置启动类型与服务依赖项
+nssm-rs set MyWebServer Start SERVICE_AUTO_START
+nssm-rs set MyWebServer DependOnService Tcpip EventLog
 
-# 设置启动类型
-nssm-rs set TestService Start SERVICE_AUTO_START
+# 以最小权限内置服务账户运行（推荐替代默认 LocalSystem）
+nssm-rs set MyWebServer ObjectName "NT AUTHORITY\NetworkService"
 
-# 设置工作目录
-nssm-rs set TestService AppDirectory "C:\MyApp"
+# 设置工作目录、优先级与 CPU 亲和性
+nssm-rs set MyWebServer AppDirectory "C:\Program Files\MyApp"
+nssm-rs set MyWebServer AppPriority HIGH_PRIORITY_CLASS
+nssm-rs set MyWebServer AppAffinity "0,1"
 
-# 设置输出重定向
-nssm-rs set TestService AppStdout "D:\Logs\TestService_stdout.log"
-nssm-rs set TestService AppStderr "D:\Logs\TestService_stderr.log"
+# 设置额外环境变量（支持传入多项，传 "" 清空）
+nssm-rs set MyWebServer AppEnvironmentExtra RUST_LOG=info "DATA_DIR=C:\ProgramData\MyApp"
 
-# 设置进程优先级
-nssm-rs set TestService AppPriority HIGH_PRIORITY_CLASS
+# 设置标准输出/错误重定向与在线日志轮转
+nssm-rs set MyWebServer AppStdout "C:\ProgramData\MyApp\logs\stdout.log"
+nssm-rs set MyWebServer AppStderr "C:\ProgramData\MyApp\logs\stderr.log"
+nssm-rs set MyWebServer AppRotateFiles 1
+nssm-rs set MyWebServer AppRotateOnline 1
+nssm-rs set MyWebServer AppRotateBytes 10485760   # 10 MiB 轮转
+nssm-rs set MyWebServer AppRotateSeconds 86400    # 24 小时轮转
 
-# 设置重启延迟
-nssm-rs set TestService AppRestartDelay 5000
-
-# 设置节流时间
-nssm-rs set TestService AppThrottle 2000
-
-# 设置退出动作
-nssm-rs set TestService AppExitAction Restart
+# 设置崩溃节流与重启策略
+nssm-rs set MyWebServer AppExitAction Restart
+nssm-rs set MyWebServer AppThrottle 2000
+nssm-rs set MyWebServer AppRestartDelay 1000
 ```
 
-### 3. 服务管理
+### 3. 服务启停与状态查询
 
 ```powershell
-# 启动服务
-nssm-rs start TestService
+nssm-rs start MyWebServer
+nssm-rs status MyWebServer
+nssm-rs restart MyWebServer
+nssm-rs stop MyWebServer
 
-# 停止服务
-nssm-rs stop TestService
-
-# 重启服务
-nssm-rs restart TestService
-
-# 查询服务状态
-nssm-rs status TestService
-
-# 列出所有由 nssm-rs 管理的服务
+# 列出所有由 nssm-rs 托管的 Windows 服务
 nssm-rs list
 ```
 
-### 4. 查看配置
+### 4. 读取与重置配置
+
+`get` 直接输出纯参数值，便于 PowerShell / CMD 脚本直接捕获变量：
 
 ```powershell
-# 查看所有参数
-nssm-rs get TestService Application
-nssm-rs get TestService AppDirectory
-nssm-rs get TestService AppParameters
-nssm-rs get TestService DisplayName
-nssm-rs get TestService Description
-nssm-rs get TestService Start
-nssm-rs get TestService AppPriority
-nssm-rs get TestService AppStdout
-nssm-rs get TestService AppStderr
-nssm-rs get TestService AppThrottle
-nssm-rs get TestService AppRestartDelay
-nssm-rs get TestService AppExitAction
+$appPath = nssm-rs get MyWebServer Application
+nssm-rs get MyWebServer AppParameters
+nssm-rs get MyWebServer ObjectName
+nssm-rs get MyWebServer DependOnService
+
+# 重置单个参数到默认值（DisplayName 会重置回服务名）
+nssm-rs reset MyWebServer AppThrottle
+nssm-rs reset MyWebServer DisplayName
 ```
 
-### 5. 重置配置
+### 5. 删除服务
 
 ```powershell
-# 重置单个参数到默认值
-nssm-rs reset TestService AppThrottle
-nssm-rs reset TestService AppPriority
-```
+# 交互式确认删除
+nssm-rs remove MyWebServer
 
-### 6. 删除服务
-
-```powershell
-# 删除服务（会要求确认）
-nssm-rs remove TestService
-
-# 强制删除服务（跳过确认）
-nssm-rs remove TestService --confirm
+# 自动化脚本中跳过确认直接删除（非交互式标准输入下必须传入 --confirm）
+nssm-rs remove MyWebServer --confirm
 ```
 
 ## 高级配置
 
-### 停止方法配置
+### 停止阶段与超时控制
+
+`AppStopMethod` 为跳过停止阶段的位掩码（`0` = 启用全部阶段，`1` = 跳过 Ctrl+C，`2` = 跳过 `WM_CLOSE`，`4` = 跳过向线程投递 `WM_QUIT`，`8` = 跳过 `TerminateJobObject` 强制终止进程树）：
 
 ```powershell
-# 配置停止方法：0=所有方法，1=跳过Ctrl+C，2=跳过WM_CLOSE，4=跳过线程终止，8=跳过进程终止
-nssm-rs set TestService AppStopMethod 0
-
-# 配置各个停止方法的超时时间（毫秒）
-nssm-rs set TestService AppStopMethod_Console 3000  # Ctrl+C 超时
-nssm-rs set TestService AppStopMethod_Window 3000   # WM_CLOSE 超时  
-nssm-rs set TestService AppStopMethod_Threads 3000  # 线程终止超时
+nssm-rs set MyWebServer AppStopMethod 0
+nssm-rs set MyWebServer AppStopMethod_Console 3000
+nssm-rs set MyWebServer AppStopMethod_Window 3000
+nssm-rs set MyWebServer AppStopMethod_Threads 3000
 ```
 
-### 控制台设置
+### 无控制台模式
+
+对于后台无控制台或 GUI 程序，启用 `AppNoConsole` 将跳过 `AllocConsole` 并以 `CREATE_NO_WINDOW` 启动子进程：
 
 ```powershell
-# 禁用控制台（对 GUI 应用有用）
-nssm-rs set TestService AppNoConsole 1
-```
-
-## 测试场景
-
-### 场景1：测试正常服务
-
-```powershell
-# 安装并启动一个正常的服务（以记事本为例）
-nssm-rs install NormalTest "C:\Windows\System32\notepad.exe"
-nssm-rs set NormalTest DisplayName "Normal Test Service"
-nssm-rs set NormalTest AppStdout "D:\Logs\normal_test.log"
-nssm-rs start NormalTest
-nssm-rs status NormalTest
-```
-
-### 场景2：测试Web服务
-
-```powershell
-# 安装一个Web服务来测试重启功能
-nssm-rs install WebTest "C:\MyApp\webserver.exe" --port 8080
-nssm-rs set WebTest AppExitAction Restart
-nssm-rs set WebTest AppRestartDelay 2000
-nssm-rs set WebTest AppStdout "D:\Logs\web_test.log"
-nssm-rs set WebTest AppStderr "D:\Logs\web_test_error.log"
-nssm-rs start WebTest
-# 观察日志，如果服务异常退出会自动重启
-```
-
-### 场景3：测试Python服务
-
-```powershell
-# 安装一个Python服务来测试脚本类应用
-nssm-rs install PythonTest "python.exe" "C:\Scripts\my_daemon.py"
-nssm-rs set PythonTest AppDirectory "C:\Scripts"
-nssm-rs set PythonTest AppThrottle 5000  # 5秒节流时间
-nssm-rs set PythonTest AppStdout "D:\Logs\python_test.log"
-nssm-rs set PythonTest AppStderr "D:\Logs\python_test_error.log"
-nssm-rs start PythonTest
-# 观察日志，Python脚本会作为服务运行
+nssm-rs set MyWebServer AppNoConsole 1
 ```
 
 ## 故障排除
 
-### 1. 权限问题
-- 确保以管理员身份运行 nssm-rs
-- 检查服务账户权限
-
-### 2. 路径问题
-- 使用绝对路径
-- 确保路径中的文件存在
-- 检查工作目录设置
-
-### 3. 日志检查
-- 查看 Windows 事件查看器中的服务日志
-- 检查设置的 stdout/stderr 重定向文件
-- 使用 `nssm-rs status` 查看服务状态
-
-### 4. 测试应用
-- 先在命令行下测试应用程序是否正常运行
-- 确认应用程序能正确处理信号（Ctrl+C等）
-
-## 与原版 NSSM 的兼容性
-
-nssm-rs 保持了与原版 NSSM 的主要接口兼容性：
-
-- 支持相同的命令行参数格式
-- 支持相同的注册表配置结构
-- 支持相同的服务管理操作
-- 支持相同的参数名称和值
-
-主要差异：
-- 基于 Rust 实现，性能更好
-- 错误处理更清晰
-- 代码更易维护和扩展
+1. **权限问题**：安装、修改与启停服务需以管理员（Administrator）身份运行终端。
+2. **安全建议**：若以默认 `LocalSystem` 运行服务，请确保 `nssm-rs.exe` 与目标可执行文件位于仅管理员可写的目录（如 `C:\Program Files`），切勿放在 `%TEMP%` 或普通用户目录下；或通过 `ObjectName` 降权至 `NT AUTHORITY\LocalService` / `NetworkService`。
+3. **诊断日志**：检查 `%ProgramData%\nssm-rs\logs\<服务名>.log` 以及配置的 `AppStdout` / `AppStderr` 日志文件。
