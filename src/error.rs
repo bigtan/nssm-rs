@@ -1,5 +1,7 @@
 use std::fmt::{self, Display, Formatter};
 
+use windows::Win32::Foundation::{E_ACCESSDENIED, ERROR_ACCESS_DENIED};
+
 #[derive(Debug)]
 pub enum AppError {
     Io(std::io::Error),
@@ -10,6 +12,12 @@ pub enum AppError {
         path: String,
         code: u32,
     },
+    RegistryTypeMismatch {
+        path: String,
+        expected: &'static str,
+        actual: u32,
+    },
+    InvalidServiceName(String),
     InvalidParameterValue {
         parameter: String,
         value: String,
@@ -21,28 +29,82 @@ pub enum AppError {
 
 pub type AppResult<T> = Result<T, AppError>;
 
+const ADMIN_HINT: &str = " (access denied; please run as Administrator)";
+
 impl Display for AppError {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(error) => write!(f, "{error}"),
-            Self::Windows(error) => write!(f, "{error}"),
-            Self::WindowsService(error) => write!(f, "{error}"),
+            Self::Io(error) => {
+                write!(f, "{error}")?;
+                if error.raw_os_error() == Some(ERROR_ACCESS_DENIED.0 as i32) {
+                    f.write_str(ADMIN_HINT)?;
+                }
+                Ok(())
+            }
+            Self::Windows(error) => {
+                write!(f, "{error}")?;
+                if error.code() == E_ACCESSDENIED
+                    || error.code() == ERROR_ACCESS_DENIED.to_hresult()
+                {
+                    f.write_str(ADMIN_HINT)?;
+                }
+                Ok(())
+            }
+            Self::WindowsService(error) => {
+                write!(f, "{error}")?;
+                if matches!(
+                    error,
+                    windows_service::Error::Winapi(io_err)
+                        if io_err.raw_os_error() == Some(ERROR_ACCESS_DENIED.0 as i32)
+                ) {
+                    f.write_str(ADMIN_HINT)?;
+                }
+                Ok(())
+            }
             Self::Registry {
                 operation,
                 path,
                 code,
-            } => write!(f, "Registry {operation} failed for '{path}' (code {code})"),
+            } => {
+                write!(f, "Registry {operation} failed for '{path}' (code {code})")?;
+                if *code == ERROR_ACCESS_DENIED.0 {
+                    f.write_str(ADMIN_HINT)?;
+                }
+                Ok(())
+            }
+            Self::RegistryTypeMismatch {
+                path,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "Registry value '{path}' has unexpected type {actual} (expected {expected})"
+            ),
+            Self::InvalidServiceName(name) => {
+                write!(f, "Invalid Windows service name: '{name}'")
+            }
             Self::InvalidParameterValue { parameter, value } => {
                 write!(f, "Invalid value '{value}' for parameter '{parameter}'")
             }
             Self::UnknownParameter(parameter) => write!(f, "Unknown parameter: {parameter}"),
-            Self::InvalidServiceState(state) => write!(f, "Invalid Windows service state: {state}"),
+            Self::InvalidServiceState(state) => {
+                write!(f, "Invalid Windows service state: {state}")
+            }
             Self::Message(message) => write!(f, "{message}"),
         }
     }
 }
 
-impl std::error::Error for AppError {}
+impl std::error::Error for AppError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Windows(error) => Some(error),
+            Self::WindowsService(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 impl From<std::io::Error> for AppError {
     fn from(value: std::io::Error) -> Self {

@@ -1,7 +1,12 @@
 use windows::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, WIN32_ERROR,
 };
-use windows::Win32::System::Registry::*;
+use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_LOCAL_MACHINE, REG_DWORD, REG_EXPAND_SZ, REG_MULTI_SZ, REG_OPTION_NON_VOLATILE,
+    REG_SAM_FLAGS, REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteTreeW,
+    RegDeleteValueW, RegEnumKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+};
 use windows::core::{PCWSTR, PWSTR};
 
 use crate::error::{AppError, AppResult};
@@ -24,7 +29,7 @@ impl RegistryKey {
                 REG_OPTION_NON_VOLATILE,
                 access,
                 None,
-                &mut handle,
+                &raw mut handle,
                 None,
             )
         };
@@ -52,7 +57,7 @@ impl RegistryKey {
                 PCWSTR::from_raw(path_wide.as_ptr()),
                 Some(0),
                 access,
-                &mut handle,
+                &raw mut handle,
             )
         };
 
@@ -90,7 +95,7 @@ impl RegistryKey {
         let name_wide = to_wide(name);
         let value_wide = to_wide(value);
         let bytes = unsafe {
-            std::slice::from_raw_parts(value_wide.as_ptr() as *const u8, value_wide.len() * 2)
+            std::slice::from_raw_parts(value_wide.as_ptr().cast::<u8>(), value_wide.len() * 2)
         };
         let result = unsafe {
             RegSetValueExW(
@@ -115,15 +120,14 @@ impl RegistryKey {
 
     pub fn set_dword(&self, name: &str, value: u32) -> AppResult<()> {
         let name_wide = to_wide(name);
-        let bytes =
-            unsafe { std::slice::from_raw_parts((&value as *const u32) as *const u8, 4usize) };
+        let bytes = value.to_ne_bytes();
         let result = unsafe {
             RegSetValueExW(
                 self.handle,
                 PCWSTR::from_raw(name_wide.as_ptr()),
                 Some(0),
                 REG_DWORD,
-                Some(bytes),
+                Some(&bytes),
             )
         };
 
@@ -142,7 +146,7 @@ impl RegistryKey {
         let name_wide = to_wide(name);
         let value_wide = encode_multi_sz(values);
         let bytes = unsafe {
-            std::slice::from_raw_parts(value_wide.as_ptr() as *const u8, value_wide.len() * 2)
+            std::slice::from_raw_parts(value_wide.as_ptr().cast::<u8>(), value_wide.len() * 2)
         };
         let result = unsafe {
             RegSetValueExW(
@@ -181,40 +185,64 @@ impl RegistryKey {
     }
 
     pub fn get_string(&self, name: &str) -> AppResult<Option<String>> {
-        let Some(buffer) = self.get_raw_value(name, "get string")? else {
+        let Some((reg_type, wide)) = self.get_wide_value(name, "get string")? else {
             return Ok(None);
         };
 
-        let wide_len = buffer.len() / 2;
-        let wide = unsafe { std::slice::from_raw_parts(buffer.as_ptr() as *const u16, wide_len) };
-        let mut text = String::from_utf16_lossy(wide);
+        if reg_type != REG_SZ && reg_type != REG_EXPAND_SZ {
+            return Err(AppError::RegistryTypeMismatch {
+                path: format!("{}\\{}", self.path, name),
+                expected: "REG_SZ or REG_EXPAND_SZ",
+                actual: reg_type.0,
+            });
+        }
+
+        let mut text = String::from_utf16_lossy(&wide);
         while text.ends_with('\0') {
             text.pop();
         }
-        Ok(Some(text))
+
+        if reg_type == REG_EXPAND_SZ {
+            Ok(Some(expand_environment_strings(&text)))
+        } else {
+            Ok(Some(text))
+        }
     }
 
     pub fn get_multi_string(&self, name: &str) -> AppResult<Option<Vec<String>>> {
-        let Some(buffer) = self.get_raw_value(name, "get multi string")? else {
+        let Some((reg_type, wide)) = self.get_wide_value(name, "get multi string")? else {
             return Ok(None);
         };
 
-        let wide_len = buffer.len() / 2;
-        let wide = unsafe { std::slice::from_raw_parts(buffer.as_ptr() as *const u16, wide_len) };
-        Ok(Some(decode_multi_sz(wide)))
+        if reg_type != REG_MULTI_SZ {
+            return Err(AppError::RegistryTypeMismatch {
+                path: format!("{}\\{}", self.path, name),
+                expected: "REG_MULTI_SZ",
+                actual: reg_type.0,
+            });
+        }
+
+        Ok(Some(decode_multi_sz(&wide)))
     }
 
-    fn get_raw_value(&self, name: &str, operation: &'static str) -> AppResult<Option<Vec<u8>>> {
+    /// Reads a registry value directly into a properly 2-byte-aligned `Vec<u16>`,
+    /// returning both its `REG_VALUE_TYPE` and the `u16` code units.
+    fn get_wide_value(
+        &self,
+        name: &str,
+        operation: &'static str,
+    ) -> AppResult<Option<(REG_VALUE_TYPE, Vec<u16>)>> {
         let name_wide = to_wide(name);
         let mut size = 0u32;
+        let mut reg_type = REG_VALUE_TYPE::default();
         let probe = unsafe {
             RegQueryValueExW(
                 self.handle,
                 PCWSTR::from_raw(name_wide.as_ptr()),
                 None,
+                Some(&raw mut reg_type),
                 None,
-                None,
-                Some(&mut size),
+                Some(&raw mut size),
             )
         };
 
@@ -230,28 +258,31 @@ impl RegistryKey {
         }
 
         // The value can grow between the size probe and the read; on
-        // ERROR_MORE_DATA `size` holds the new requirement, so retry.
+        // ERROR_MORE_DATA `size` holds the new byte requirement, so retry.
         loop {
-            let mut buffer = vec![0u8; size as usize];
+            let word_capacity = (size as usize).div_ceil(2).max(1);
+            let mut buffer = vec![0u16; word_capacity];
+            let mut read_bytes = (word_capacity * 2) as u32;
             let result = unsafe {
                 RegQueryValueExW(
                     self.handle,
                     PCWSTR::from_raw(name_wide.as_ptr()),
                     None,
-                    None,
-                    Some(buffer.as_mut_ptr()),
-                    Some(&mut size),
+                    Some(&raw mut reg_type),
+                    Some(buffer.as_mut_ptr().cast::<u8>()),
+                    Some(&raw mut read_bytes),
                 )
             };
 
             if result == WIN32_ERROR(0) {
-                buffer.truncate(size as usize);
-                return Ok(Some(buffer));
+                buffer.truncate((read_bytes as usize) / 2);
+                return Ok(Some((reg_type, buffer)));
             }
             if result == ERROR_FILE_NOT_FOUND {
                 return Ok(None);
             }
             if result == ERROR_MORE_DATA {
+                size = read_bytes;
                 continue;
             }
             return Err(AppError::Registry {
@@ -266,25 +297,40 @@ impl RegistryKey {
         let name_wide = to_wide(name);
         let mut value = 0u32;
         let mut size = 4u32;
+        let mut reg_type = REG_VALUE_TYPE::default();
         let result = unsafe {
             RegQueryValueExW(
                 self.handle,
                 PCWSTR::from_raw(name_wide.as_ptr()),
                 None,
-                None,
-                Some((&mut value as *mut u32) as *mut u8),
-                Some(&mut size),
+                Some(&raw mut reg_type),
+                Some((&raw mut value).cast::<u8>()),
+                Some(&raw mut size),
             )
         };
 
         if result == ERROR_FILE_NOT_FOUND {
             return Ok(None);
         }
+        if result == ERROR_MORE_DATA || (result == WIN32_ERROR(0) && reg_type != REG_DWORD) {
+            return Err(AppError::RegistryTypeMismatch {
+                path: format!("{}\\{}", self.path, name),
+                expected: "REG_DWORD",
+                actual: reg_type.0,
+            });
+        }
         if result != WIN32_ERROR(0) {
             return Err(AppError::Registry {
                 operation: "get dword",
                 path: format!("{}\\{}", self.path, name),
                 code: result.0,
+            });
+        }
+        if size != 4 {
+            return Err(AppError::RegistryTypeMismatch {
+                path: format!("{}\\{}", self.path, name),
+                expected: "4-byte REG_DWORD",
+                actual: reg_type.0,
             });
         }
 
@@ -303,7 +349,7 @@ impl RegistryKey {
                     self.handle,
                     index,
                     Some(PWSTR::from_raw(name.as_mut_ptr())),
-                    &mut name_len,
+                    &raw mut name_len,
                     None,
                     Some(PWSTR::null()),
                     None,
@@ -338,13 +384,15 @@ impl Drop for RegistryKey {
     }
 }
 
+#[must_use]
 pub fn to_wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Encode strings as a REG_MULTI_SZ blob: each string null-terminated,
+/// Encode strings as a `REG_MULTI_SZ` blob: each string null-terminated,
 /// with a final extra null. An empty list encodes as two nulls.
-fn encode_multi_sz(values: &[String]) -> Vec<u16> {
+#[must_use]
+pub fn encode_multi_sz(values: &[String]) -> Vec<u16> {
     let mut wide = Vec::new();
     for value in values {
         wide.extend(value.encode_utf16());
@@ -357,11 +405,31 @@ fn encode_multi_sz(values: &[String]) -> Vec<u16> {
     wide
 }
 
-fn decode_multi_sz(wide: &[u16]) -> Vec<String> {
+#[must_use]
+pub fn decode_multi_sz(wide: &[u16]) -> Vec<String> {
     wide.split(|&ch| ch == 0)
         .filter(|part| !part.is_empty())
         .map(String::from_utf16_lossy)
         .collect()
+}
+
+fn expand_environment_strings(input: &str) -> String {
+    if !input.contains('%') {
+        return input.to_string();
+    }
+    let input_wide = to_wide(input);
+    let needed = unsafe { ExpandEnvironmentStringsW(PCWSTR::from_raw(input_wide.as_ptr()), None) };
+    if needed == 0 {
+        return input.to_string();
+    }
+    let mut buffer = vec![0u16; needed as usize];
+    let written = unsafe {
+        ExpandEnvironmentStringsW(PCWSTR::from_raw(input_wide.as_ptr()), Some(&mut buffer))
+    };
+    if written == 0 || written > needed {
+        return input.to_string();
+    }
+    String::from_utf16_lossy(&buffer[..(written as usize).saturating_sub(1)])
 }
 
 #[cfg(test)]
@@ -381,5 +449,13 @@ mod tests {
         let encoded = encode_multi_sz(&[]);
         assert_eq!(encoded, vec![0, 0]);
         assert!(decode_multi_sz(&encoded).is_empty());
+    }
+
+    #[test]
+    fn expand_environment_strings_expands_known_var() {
+        // SystemRoot or ComSpec is always defined on Windows.
+        let expanded = expand_environment_strings(r"%SystemRoot%\System32");
+        assert!(!expanded.contains("%SystemRoot%"));
+        assert!(expanded.ends_with(r"\System32"));
     }
 }

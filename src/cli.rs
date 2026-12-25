@@ -59,9 +59,10 @@ pub enum Commands {
         service_name: String,
         /// Parameter name
         parameter: String,
-        /// Parameter value. AppEnvironmentExtra accepts multiple KEY=VALUE
-        /// entries; AppParameters accepts multiple arguments which are
-        /// quoted and joined.
+        /// Parameter value. `AppEnvironment` / `AppEnvironmentExtra` accept
+        /// multiple `KEY=VALUE` entries; `DependOnService` accepts multiple
+        /// service names; `AppParameters` quotes and joins multiple arguments;
+        /// `ObjectName` accepts `<account>` or `<account> <password>`.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true)]
         value: Vec<String>,
     },

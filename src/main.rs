@@ -1,19 +1,14 @@
-mod cli;
-mod cmdline;
-mod config;
-mod error;
-mod parameters;
-mod registry;
-mod service_manager;
-mod service_runner;
-
 use clap::Parser;
-use cli::{Cli, Commands};
-use error::AppResult;
 use log::{debug, error, info};
-use parameters::ServiceParameter;
-use service_manager::ServiceManager;
-use service_runner::run_service;
+use nssm_rs::cli::{Cli, Commands};
+use nssm_rs::error::AppResult;
+use nssm_rs::parameters::ServiceParameter;
+#[cfg(windows)]
+use nssm_rs::security::{open_service_log_file, redact_parameter_for_log};
+#[cfg(windows)]
+use nssm_rs::service_manager::ServiceManager;
+#[cfg(windows)]
+use nssm_rs::service_runner::run_service;
 
 #[cfg(windows)]
 fn main() {
@@ -54,6 +49,7 @@ fn run(cli: Cli) -> AppResult<()> {
         command => {
             let service_manager = match command {
                 Commands::Install { .. } => ServiceManager::new_for_install()?,
+                Commands::List => ServiceManager::new_for_list()?,
                 _ => ServiceManager::new()?,
             };
             execute_command(&service_manager, command)
@@ -99,9 +95,12 @@ fn execute_command(service_manager: &ServiceManager, command: Commands) -> AppRe
             parameter,
             value,
         } => {
+            let display_value = ServiceParameter::parse(&parameter).map_or_else(
+                |_| "<unvalidated>".to_string(),
+                |parsed| redact_parameter_for_log(parsed, &value),
+            );
             info!(
-                "Setting parameter '{parameter}' = '{}' for service '{service_name}'",
-                value.join(" ")
+                "Setting parameter '{parameter}' = '{display_value}' for service '{service_name}'"
             );
             service_manager.set_service_parameter(&service_name, &parameter, &value)
         }
@@ -117,27 +116,7 @@ fn execute_command(service_manager: &ServiceManager, command: Commands) -> AppRe
         Commands::Reset {
             service_name,
             parameter,
-        } => {
-            let parameter = ServiceParameter::parse(&parameter)?;
-            if parameter == ServiceParameter::Application {
-                return Err(error::AppError::Message(
-                    "APPLICATION cannot be reset to an empty value; set a new path instead"
-                        .to_string(),
-                ));
-            }
-            let default_value = parameter.default_value();
-            info!(
-                "Resetting parameter '{}' for service '{}' to '{}'",
-                parameter.as_str(),
-                service_name,
-                default_value
-            );
-            service_manager.set_service_parameter(
-                &service_name,
-                parameter.as_str(),
-                &[default_value],
-            )
-        }
+        } => service_manager.reset_service_parameter(&service_name, &parameter),
         Commands::Status { service_name } => {
             info!("Querying status for service '{service_name}'");
             service_manager.query_service_status(&service_name)
@@ -178,8 +157,7 @@ fn init_logging(cli: &Cli) {
 
     if let Commands::Run { name } = &cli.command {
         // When running as a service, stdout only reaches a hidden console;
-        // log to a per-service file so launches, exits and stop sequences
-        // can actually be diagnosed.
+        // log to a hardened, size-rotated per-service file in %ProgramData%\nssm-rs\logs.
         builder.filter_level(if cli.debug {
             log::LevelFilter::Debug
         } else {
@@ -206,33 +184,4 @@ fn init_logging(cli: &Cli) {
     if cli.verbose {
         info!("Verbose mode enabled");
     }
-}
-
-/// Opens %ProgramData%\nssm-rs\logs\<service>.log for appending.
-#[cfg(windows)]
-fn open_service_log_file(service_name: &str) -> Option<std::fs::File> {
-    use std::path::PathBuf;
-
-    let base = std::env::var_os("ProgramData")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
-    let dir = base.join("nssm-rs").join("logs");
-    std::fs::create_dir_all(&dir).ok()?;
-
-    let sanitized: String = service_name
-        .chars()
-        .map(|ch| {
-            if matches!(ch, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
-                '_'
-            } else {
-                ch
-            }
-        })
-        .collect();
-
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(dir.join(format!("{sanitized}.log")))
-        .ok()
 }
